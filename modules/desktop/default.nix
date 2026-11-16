@@ -155,7 +155,6 @@ in
           pkgs.keyutils.lib
           pkgs.libGL
           pkgs.libGLU
-          pkgs.libappindicator-gtk2
           pkgs.libcaca
           pkgs.libcanberra
           pkgs.libcap

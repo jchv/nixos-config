@@ -1,4 +1,15 @@
 { pkgs, ... }:
+let
+  signKernelModules =
+    pkg:
+    pkg.overrideAttrs (old: {
+      postFixup = (old.postFixup or "") + ''
+        while IFS= read -r -d $'\0' module; do
+          ${pkgs.buildPackages.kmodigest}/bin/kmodigest "$module"
+        done < <(find "$out/lib/modules" -name '*.ko' -type f -print0)
+      '';
+    });
+in
 {
   imports = [
     ./hardware-configuration.nix
@@ -6,7 +17,9 @@
 
   config = {
     boot = {
-      kernelPackages = pkgs.linuxPackages_latest;
+      kernelPackages = pkgs.linuxPackages_latest.extend (_: prev: {
+        gcadapter-oc-kmod = signKernelModules prev.gcadapter-oc-kmod;
+      });
     };
     disko.devices = {
       disk = {
