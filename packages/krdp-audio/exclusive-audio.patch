@@ -1,0 +1,552 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 2654c96..b211f95 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -73,6 +73,7 @@ set_package_properties(PAM PROPERTIES DESCRIPTION "PAM Libraries"
+                       )
+ 
+ pkg_check_modules(Libei REQUIRED IMPORTED_TARGET libei-1.0>=1.6)
++pkg_check_modules(PipeWire REQUIRED IMPORTED_TARGET libpipewire-0.3)
+ 
+ ecm_find_qmlmodule(org.kde.kirigamiaddons.formcard REQUIRED)
+ 
+diff --git a/server/SessionController.cpp b/server/SessionController.cpp
+index 00bbcaf..ff93160 100644
+--- a/server/SessionController.cpp
++++ b/server/SessionController.cpp
+@@ -80,6 +80,9 @@ public:
+         m_sessionStarted = true;
+         connection->videoStream()->setPipeWireSource(session->nodeId(), session->objectSerial(), session->takePipeWireFd());
+         connection->videoStream()->setStreamingEnabled(connection->videoStream()->enabled());
++        if (!audioOutputName.isEmpty()) {
++            connection->startAudio(audioOutputName);
++        }
+     }
+ 
+     void onConnectionDestroyed()
+@@ -92,6 +95,7 @@ public:
+ 
+     std::unique_ptr<KRdp::AbstractSession> session;
+     QPointer<KRdp::RdpConnection> connection;
++    QString audioOutputName;
+     KStatusNotifierItem *m_sni;
+     bool m_sessionStarted = false;
+ };
+@@ -258,6 +262,7 @@ void SessionController::onNewConnection(KRdp::RdpConnection *newConnection)
+                 // we do not set a virtual monitor, allowing the client to see all the existing session.
+                 break;
+             case OperationMode::RemoteAccess:
++                wrapper->audioOutputName = i18n("Remote Audio");
+                 // a new connection takes the session over from the existing ones
+                 for (const auto &other : m_wrappers) {
+                     if (other->connection) {
+diff --git a/src/AudioStream.cpp b/src/AudioStream.cpp
+new file mode 100644
+index 0000000..a998b83
+--- /dev/null
++++ b/src/AudioStream.cpp
+@@ -0,0 +1,236 @@
++// SPDX-FileCopyrightText: None
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++
++#include "AudioStream.h"
++
++#include <algorithm>
++#include <cerrno>
++#include <cstdlib>
++
++#include <pipewire/pipewire.h>
++#include <spa/param/audio/format-utils.h>
++#include <winpr/sysinfo.h>
++
++#include <freerdp/freerdp.h>
++
++#include "krdp_logging.h"
++
++namespace KRdp
++{
++
++static constexpr uint32_t sampleRate = 48000;
++static constexpr uint16_t channels = 2;
++static constexpr uint16_t frameSize = channels * sizeof(int16_t);
++static constexpr uint16_t wave2Version = 8;
++// The 16-bit BodySize includes 12 bytes of Wave2 fields before the PCM.
++static constexpr uint32_t maxWave2PcmBytes = (UINT16_MAX - 12) / frameSize * frameSize;
++
++static constexpr AUDIO_FORMAT pcmFormat = {
++    .wFormatTag = WAVE_FORMAT_PCM,
++    .nChannels = channels,
++    .nSamplesPerSec = sampleRate,
++    .nAvgBytesPerSec = sampleRate * frameSize,
++    .nBlockAlign = frameSize,
++    .wBitsPerSample = 16,
++};
++
++bool AudioStream::isSupported()
++{
++    // FreeRDP 3.32.1 fixed rdpsnd teardown when the caller dispatches the channel.
++    int major, minor, patch;
++    freerdp_get_version(&major, &minor, &patch);
++    return std::array{major, minor, patch} >= std::array{3, 32, 1};
++}
++
++AudioStream::AudioStream(HANDLE channelManager, const QString &outputName)
++    : m_channel(rdpsnd_server_context_new(channelManager), rdpsnd_server_context_free)
++    , m_outputName(outputName)
++{
++    if (m_channel) {
++        // FreeRDP owns server_formats.
++        auto formats = static_cast<AUDIO_FORMAT *>(std::malloc(sizeof(AUDIO_FORMAT)));
++        if (formats) {
++            *formats = pcmFormat;
++            m_channel->server_formats = formats;
++            m_channel->num_server_formats = 1;
++            m_channel->data = this;
++            m_channel->Activated = [](RdpsndServerContext *context) {
++                static_cast<AudioStream *>(context->data)->activate();
++            };
++            if (m_channel->Initialize(m_channel.get(), FALSE) == CHANNEL_RC_OK) {
++                m_channelEvent = rdpsnd_server_get_event_handle(m_channel.get());
++            }
++        }
++    }
++    if (!m_channelEvent) {
++        qCWarning(KRDP) << "Could not initialize the RDP audio channel";
++        m_failed = true;
++    }
++}
++
++AudioStream::~AudioStream()
++{
++    m_failed = true;
++    if (m_stream) {
++        pw_stream_destroy(m_stream);
++    }
++    if (m_pipeWireEvent) {
++        CloseHandle(m_pipeWireEvent);
++    }
++    if (m_loop) {
++        pw_loop_leave(m_loop);
++        pw_loop_destroy(m_loop);
++    }
++}
++
++std::array<HANDLE, 2> AudioStream::eventHandles() const
++{
++    return {m_channelEvent, m_pipeWireEvent};
++}
++
++bool AudioStream::processEvents()
++{
++    if (m_channelEvent && WaitForSingleObject(m_channelEvent, 0) == WAIT_OBJECT_0) {
++        const auto result = rdpsnd_server_handle_messages(m_channel.get());
++        if (result != CHANNEL_RC_OK && result != ERROR_NO_DATA) {
++            qCWarning(KRDP) << "Could not process RDP audio channel data:" << result;
++            return false;
++        }
++    }
++    if (m_pipeWireEvent && WaitForSingleObject(m_pipeWireEvent, 0) == WAIT_OBJECT_0) {
++        const int result = pw_loop_iterate(m_loop, 0);
++        if (result < 0 && result != -EINTR) {
++            qCWarning(KRDP) << "Could not process PipeWire audio events";
++            return false;
++        }
++    }
++    return !m_failed;
++}
++
++void AudioStream::activate()
++{
++    if (m_stream || m_failed) {
++        return;
++    }
++    if (m_channel->clientVersion >= wave2Version && (m_channel->capsFlags & TSSNDCAPS_ALIVE)) {
++        for (uint16_t i = 0; i < m_channel->num_client_formats; ++i) {
++            const auto &format = m_channel->client_formats[i];
++            if (audio_format_compatible(&pcmFormat, &format) && format.nBlockAlign == pcmFormat.nBlockAlign) {
++                m_clientFormat = i;
++                break;
++            }
++        }
++    }
++    if (!m_clientFormat) {
++        qCDebug(KRDP) << "The RDP client did not negotiate Wave2 PCM playback";
++        m_failed = true;
++        return;
++    }
++
++    // PipeWire is also used by KPipeWire. Keep our initialization for the life of the process.
++    static const bool initialized = [] {
++        pw_init(nullptr, nullptr);
++        return true;
++    }();
++    Q_UNUSED(initialized);
++
++    m_loop = pw_loop_new(nullptr);
++    if (!m_loop) {
++        qCWarning(KRDP) << "Could not create the PipeWire audio loop";
++        m_failed = true;
++        return;
++    }
++    pw_loop_enter(m_loop);
++    m_pipeWireEvent = CreateFileDescriptorEvent(nullptr, TRUE, FALSE, pw_loop_get_fd(m_loop), WINPR_FD_READ);
++    if (!m_pipeWireEvent) {
++        qCWarning(KRDP) << "Could not watch the PipeWire audio loop";
++        m_failed = true;
++        return;
++    }
++
++    static const pw_stream_events events = {
++        .version = PW_VERSION_STREAM_EVENTS,
++        .state_changed =
++            [](void *data, pw_stream_state old, pw_stream_state state, const char *error) {
++                auto stream = static_cast<AudioStream *>(data);
++                if (!stream->m_failed && (state == PW_STREAM_STATE_ERROR || (state == PW_STREAM_STATE_UNCONNECTED && old != PW_STREAM_STATE_UNCONNECTED))) {
++                    qCWarning(KRDP) << "PipeWire audio stream disconnected:" << error;
++                    stream->m_failed = true;
++                }
++            },
++        .process =
++            [](void *data) {
++                static_cast<AudioStream *>(data)->sendSamples();
++            },
++    };
++    auto properties = pw_properties_new(PW_KEY_MEDIA_CLASS,
++                                        "Audio/Sink",
++                                        PW_KEY_NODE_NAME,
++                                        "krdp-remote-audio",
++                                        PW_KEY_NODE_DESCRIPTION,
++                                        m_outputName.toUtf8().constData(),
++                                        PW_KEY_NODE_NETWORK,
++                                        "true",
++                                        PW_KEY_PRIORITY_SESSION,
++                                        "2500",
++                                        "adapter.auto-port-config",
++                                        "{ mode = dsp monitor = true position = preserve }",
++                                        nullptr);
++    if (properties) {
++        m_stream = pw_stream_new_simple(m_loop, "krdp-remote-audio", properties, &events, this);
++    }
++
++    alignas(8) uint8_t storage[256];
++    spa_pod_builder builder = SPA_POD_BUILDER_INIT(storage, sizeof(storage));
++    const spa_audio_info_raw format = {
++        .format = SPA_AUDIO_FORMAT_S16_LE,
++        .rate = sampleRate,
++        .channels = channels,
++        .position = {SPA_AUDIO_CHANNEL_FL, SPA_AUDIO_CHANNEL_FR},
++    };
++    const spa_pod *params[] = {spa_format_audio_raw_build(&builder, SPA_PARAM_EnumFormat, &format)};
++    if (!m_stream || pw_stream_connect(m_stream, PW_DIRECTION_INPUT, PW_ID_ANY, PW_STREAM_FLAG_MAP_BUFFERS, params, 1) < 0) {
++        qCWarning(KRDP) << "Could not create the Remote Audio PipeWire sink";
++        m_failed = true;
++    }
++}
++
++void AudioStream::sendSamples()
++{
++    auto buffer = pw_stream_dequeue_buffer(m_stream);
++    if (!buffer) {
++        return;
++    }
++
++    if (!m_failed && buffer->buffer->n_datas > 0) {
++        const auto &data = buffer->buffer->datas[0];
++        if (data.data && data.maxsize && data.chunk && !(data.chunk->flags & (SPA_CHUNK_FLAG_EMPTY | SPA_CHUNK_FLAG_CORRUPTED))) {
++            const auto offset = data.chunk->offset % data.maxsize;
++            const auto size = std::min(data.chunk->size, data.maxsize - offset);
++            if (!sendPcm(static_cast<const uint8_t *>(data.data) + offset, size / frameSize * frameSize)) {
++                qCWarning(KRDP) << "Could not send RDP audio samples";
++                m_failed = true;
++            }
++        }
++    }
++
++    pw_stream_queue_buffer(m_stream, buffer);
++}
++
++bool AudioStream::sendPcm(const uint8_t *samples, uint32_t size)
++{
++    // PipeWire already supplies signed little-endian PCM. FreeRDP's FFmpeg DSP
++    // can re-encode it as unsigned PCM, so send the bytes directly.
++    while (size > 0) {
++        const auto length = std::min(size, maxWave2PcmBytes);
++        const auto timestamp = GetTickCount64();
++        if (m_channel->SendSamples2(m_channel.get(), *m_clientFormat, samples, length, uint16_t(timestamp), uint32_t(timestamp)) != CHANNEL_RC_OK) {
++            return false;
++        }
++        samples += length;
++        size -= length;
++    }
++    return true;
++}
++
++}
+diff --git a/src/AudioStream.h b/src/AudioStream.h
+new file mode 100644
+index 0000000..42cd4c1
+--- /dev/null
++++ b/src/AudioStream.h
+@@ -0,0 +1,46 @@
++// SPDX-FileCopyrightText: None
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++
++#pragma once
++
++#include <array>
++#include <memory>
++#include <optional>
++
++#include <QString>
++
++#include <freerdp/server/rdpsnd.h>
++
++struct pw_loop;
++struct pw_stream;
++
++namespace KRdp
++{
++
++// Owned and processed by the RDP connection thread.
++class AudioStream
++{
++public:
++    AudioStream(HANDLE channelManager, const QString &outputName);
++    ~AudioStream();
++
++    static bool isSupported();
++    std::array<HANDLE, 2> eventHandles() const;
++    bool processEvents();
++
++private:
++    void activate();
++    void sendSamples();
++    bool sendPcm(const uint8_t *samples, uint32_t size);
++
++    std::unique_ptr<RdpsndServerContext, decltype(&rdpsnd_server_context_free)> m_channel;
++    std::optional<uint16_t> m_clientFormat;
++    QString m_outputName;
++    HANDLE m_channelEvent = nullptr;
++    HANDLE m_pipeWireEvent = nullptr;
++    pw_loop *m_loop = nullptr;
++    pw_stream *m_stream = nullptr;
++    bool m_failed = false;
++};
++
++}
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 8f8cf97..4422959 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -15,6 +15,8 @@ endif()
+ 
+ target_sources(KRdp PRIVATE
+     AbstractSession.cpp
++    AudioStream.cpp
++    AudioStream.h
+     Clipboard.cpp
+     Clipboard.h
+     DisplayControl.cpp
+@@ -97,6 +99,8 @@ target_link_libraries(KRdp PUBLIC
+     XKB::XKB
+ )
+ 
++target_link_libraries(KRdp PRIVATE PkgConfig::PipeWire)
++
+ set_target_properties(KRdp PROPERTIES
+     VERSION ${PROJECT_VERSION}
+     SOVERSION ${PROJECT_VERSION_MAJOR}
+diff --git a/src/RdpConnection.cpp b/src/RdpConnection.cpp
+index 61d64a6..e697c5d 100644
+--- a/src/RdpConnection.cpp
++++ b/src/RdpConnection.cpp
+@@ -9,6 +9,8 @@
+ 
+ #include "RdpConnection.h"
+ 
++#include <array>
++#include <atomic>
+ #include <filesystem>
+ #include <optional>
+ 
+@@ -27,6 +29,7 @@
+ #include <freerdp/channels/drdynvc.h>
+ 
+ #include "AbstractSession.h"
++#include "AudioStream.h"
+ #include "Clipboard.h"
+ #include "Cursor.h"
+ #include "DisplayControl.h"
+@@ -244,6 +247,8 @@ public:
+ 
+     State state = State::Initial;
+     bool qualitySeeded = false;
++    QString audioOutputName;
++    std::atomic_bool audioRequested{false};
+ 
+     qintptr socketHandle;
+ 
+@@ -258,18 +263,16 @@ public:
+ 
+     std::jthread thread;
+ 
+-    // Manual-reset event the run thread waits on alongside the peer transport
+-    // handles. Signalling it wakes the thread for teardown without any protocol
+-    // I/O on the peer from the calling thread.
+-    HANDLE stopEvent = nullptr;
++    // Wake the run thread when the Qt thread requests audio or teardown.
++    HANDLE wakeEvent = nullptr;
+ 
+     // Ask the run thread to finish, from any thread. It owns the peer and closes
+     // it as it exits, so callers never touch the peer themselves.
+     void requestStop()
+     {
+         thread.request_stop();
+-        if (stopEvent) {
+-            SetEvent(stopEvent);
++        if (wakeEvent) {
++            SetEvent(wakeEvent);
+         }
+     }
+ 
+@@ -302,7 +305,7 @@ RdpConnection::RdpConnection(Server *server, qintptr socketHandle)
+ RdpConnection::~RdpConnection()
+ {
+     // The run thread owns the peer transport and closes it as it exits, so just
+-    // wake it (stopEvent) and join before we free. Closing the peer here, while
++    // wake it and join before we free. Closing the peer here, while
+     // the run thread still reads the same transport, races inside FreeRDP and
+     // crashes on shutdown.
+     if (d->thread.joinable()) {
+@@ -321,8 +324,8 @@ RdpConnection::~RdpConnection()
+         freerdp_peer_free(d->peer);
+     }
+ 
+-    if (d->stopEvent) {
+-        CloseHandle(d->stopEvent);
++    if (d->wakeEvent) {
++        CloseHandle(d->wakeEvent);
+     }
+ }
+ 
+@@ -395,6 +398,16 @@ NetworkDetection *RdpConnection::networkDetection() const
+     return d->networkDetection.get();
+ }
+ 
++void RdpConnection::startAudio(const QString &name)
++{
++    if (d->audioRequested.load(std::memory_order_relaxed) || !AudioStream::isSupported()) {
++        return;
++    }
++    d->audioOutputName = name;
++    d->audioRequested.store(true, std::memory_order_release);
++    SetEvent(d->wakeEvent);
++}
++
+ void RdpConnection::initialize()
+ {
+     setState(State::Starting);
+@@ -461,7 +474,6 @@ void RdpConnection::initialize()
+     // PSEUDO_XSERVER is apparently required for things to work properly.
+     freerdp_settings_set_uint32(settings, FreeRDP_OsMinorType, OSMINORTYPE_PSEUDO_XSERVER);
+ 
+-    // TODO: Implement audio support
+     freerdp_settings_set_bool(settings, FreeRDP_AudioPlayback, false);
+ 
+     freerdp_settings_set_uint32(settings, FreeRDP_ColorDepth, 32);
+@@ -514,9 +526,13 @@ void RdpConnection::initialize()
+ 
+     qCDebug(KRDP) << "Session setup completed, start processing...";
+ 
+-    // Manual-reset event the run thread waits on, so teardown can wake it
+-    // without protocol I/O on the peer. Created before the thread starts.
+-    d->stopEvent = CreateEvent(nullptr, TRUE, FALSE, nullptr);
++    d->wakeEvent = CreateEvent(nullptr, FALSE, FALSE, nullptr);
++    if (!d->wakeEvent) {
++        qCWarning(KRDP) << "Unable to create the connection wake event";
++        d->peer->Close(d->peer);
++        setState(State::Closed);
++        return;
++    }
+ 
+     // Perform actual communication on a separate thread.
+     d->thread = std::jthread(std::bind(&RdpConnection::run, this, std::placeholders::_1));
+@@ -527,21 +543,29 @@ void RdpConnection::run(std::stop_token stopToken)
+ {
+     auto context = reinterpret_cast<PeerContext *>(d->peer->context);
+     auto channelEvent = WTSVirtualChannelManagerGetEventHandle(context->virtualChannelManager);
++    std::unique_ptr<AudioStream> audioStream;
++    bool audioAttempted = false;
+     BYTE lastDrdynvcState = 0xFF;
+     bool lastDrdynvcJoined = false;
+     setState(State::Running);
+ 
+     while (!stopToken.stop_requested()) {
+-        // events[0] = virtual channel manager, events[1] = stopEvent (signalled
+-        // for teardown), the rest = peer transport handles.
+-        std::array<HANDLE, 33> events{channelEvent, d->stopEvent};
+-        auto handleCount = d->peer->GetEventHandles(d->peer, events.data() + 2, 31);
++        std::array<HANDLE, 35> events{channelEvent, d->wakeEvent};
++        DWORD eventCount = 2;
++        if (audioStream) {
++            for (const auto event : audioStream->eventHandles()) {
++                if (event) {
++                    events[eventCount++] = event;
++                }
++            }
++        }
++        auto handleCount = d->peer->GetEventHandles(d->peer, events.data() + eventCount, 31);
+         if (handleCount <= 0) {
+             qCDebug(KRDP) << "Unable to get transport event handles";
+             break;
+         }
+         // Wait for something to happen on the connection.
+-        WaitForMultipleObjects(2 + handleCount, events.data(), FALSE, INFINITE);
++        WaitForMultipleObjects(eventCount + handleCount, events.data(), FALSE, INFINITE);
+ 
+         // Bail out before touching the peer transport if we were asked to stop,
+         // so teardown stays race-free.
+@@ -571,6 +595,18 @@ void RdpConnection::run(std::stop_token stopToken)
+             break;
+         }
+ 
++        if (!audioAttempted && d->audioRequested.load(std::memory_order_acquire)) {
++            audioAttempted = true;
++            const auto settings = d->peer->context->settings;
++            if (freerdp_settings_get_bool(settings, FreeRDP_AudioPlayback) && !freerdp_settings_get_bool(settings, FreeRDP_RemoteConsoleAudio)
++                && WTSVirtualChannelManagerIsChannelJoined(context->virtualChannelManager, RDPSND_CHANNEL_NAME)) {
++                audioStream = std::make_unique<AudioStream>(context->virtualChannelManager, d->audioOutputName);
++            }
++        }
++        if (audioStream && !audioStream->processEvents()) {
++            audioStream.reset();
++        }
++
+         if (d->peer->connected && d->state == State::Activated && cliprdrJoined) {
+             if (!d->clipboard->initialize()) {
+                 break;
+@@ -606,6 +642,7 @@ void RdpConnection::run(std::stop_token stopToken)
+     }
+ 
+     qCDebug(KRDP) << "Closing session";
++    audioStream.reset();
+ 
+     // Close the peer here, on the thread that owns it. Every other close path
+     // just asks this thread to stop, so once a run thread exists this is the
+diff --git a/src/RdpConnection.h b/src/RdpConnection.h
+index 2c1e4d6..d6ce1e0 100644
+--- a/src/RdpConnection.h
++++ b/src/RdpConnection.h
+@@ -105,6 +105,12 @@ public:
+ 
+     NetworkDetection *networkDetection() const;
+ 
++    /**
++     * Start playback redirection with the given local output name.
++     * Call on the Qt thread once the desktop session has started.
++     */
++    void startAudio(const QString &name);
++
+ private:
+     friend BOOL peerCapabilities(freerdp_peer *);
+     friend BOOL peerActivate(freerdp_peer *);

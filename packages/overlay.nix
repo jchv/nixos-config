@@ -109,4 +109,18 @@ in
     meta = prev.deadbeef.meta;
   };
   lore = final.callPackage ./lore { };
+
+  kdePackages = prev.kdePackages.overrideScope (kfinal: kprev: {
+    krdp = kprev.krdp.overrideAttrs (old: {
+      version = "6.8.80";
+      src = prev.fetchFromGitHub {
+        owner = "KDE";
+        repo = "krdp";
+        rev = "feea00a918e4904f544a5fb9892cdfac3eca672c";
+        hash = "sha256-trRylsYq5Wft4FMX02XYtJsYjfQA6YbIUlVTu/A9wL8=";
+      };
+      patches = [ ./krdp-audio/exclusive-audio.patch ];
+      buildInputs = old.buildInputs ++ [ prev.pipewire ];
+    });
+  });
 }
