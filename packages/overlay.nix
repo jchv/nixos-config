@@ -24,6 +24,18 @@ in
     system = prev.stdenv.hostPlatform.system;
   };
   firefoxAddons = lib.recurseIntoAttrs (callPackage ./firefox-addons { inherit (final) nur; });
+  mullvad-upgrade-tunnel = final.buildGoModule (attrs: {
+    pname = "mullvad-upgrade-tunnel";
+    version = "1.0.6";
+    src = final.fetchFromGitHub {
+      owner = "mullvad";
+      repo = "wgephemeralpeer";
+      tag = "v${attrs.version}";
+      hash = "sha256-Dut6XnWWjtrmuuCxqwdLN4rnicXp1+MgZLkmmnCaZUc=";
+    };
+    vendorHash = null;
+    ldflags = [ "-X main.VERSION=v${attrs.version}" ];
+  });
   kiofuse-mpv = patchDesktopFilesForKioFuse prev.mpv;
   kiofuse-vlc = patchDesktopFilesForKioFuse prev.vlc;
   element-desktop-wayland = prev.symlinkJoin {

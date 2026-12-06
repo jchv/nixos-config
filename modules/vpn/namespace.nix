@@ -91,6 +91,7 @@
         path = [
           pkgs.iproute2
           pkgs.wireguard-tools
+          pkgs.mullvad-upgrade-tunnel
           pkgs.iptables
           pkgs.curl
           pkgs.jq
@@ -102,6 +103,7 @@
         script = ''
           set -e
           NAMESPACE="${mullvadNamespace}"
+          BOOTSTRAP="$NAMESPACE-bootstrap"
           INTERFACE="${mullvadInterface}"
           PRIVATEKEY_PATH="${config.sops.secrets."mullvad/${config.networking.hostName}/privateKey".path}"
           PUBLICKEY="$(cat $PRIVATEKEY_PATH | ${pkgs.wireguard-tools}/bin/wg pubkey)"
@@ -130,28 +132,34 @@
 
           echo "[+] Setting up $INTERFACE in $NAMESPACE to connect to $IPV4_ENDPOINT and $IPV6_ENDPOINT."
 
-          echo -n "[+] Turning off existing interface $INTERFACE if exists... "
-          ip -n "$NAMESPACE" link set "$INTERFACE" down 2>/dev/null && echo "Done." || echo "Not found."
-
-          echo -n "[+] Removing existing interface $INTERFACE if exists... "
-          ip -n "$NAMESPACE" link delete "$INTERFACE" 2>/dev/null && echo "Done." || echo "Not found."
-
           echo "[+] Creating namespace $NAMESPACE if not exists..."
           [ -f "/run/netns/$NAMESPACE" ] && echo "[-] Namespace exists." || ip netns add "$NAMESPACE"
 
-          echo "[+] Creating interface $INTERFACE."
-          ip link add "$INTERFACE" type wireguard || echo "$INTERFACE exists."
+          if ip -n "$NAMESPACE" link show dev "$INTERFACE" >/dev/null 2>&1; then
+            ip -n "$NAMESPACE" link delete "$INTERFACE"
+          fi
+          if [ -e "/run/netns/$BOOTSTRAP" ]; then
+            ip netns delete "$BOOTSTRAP"
+          fi
+          ip netns add "$BOOTSTRAP"
+          trap 'ip netns delete "$BOOTSTRAP"' EXIT
 
-          # Currently do not connect to IPv6. grumble grumble
-          echo "[+] Uploading Wireguard configuration to $INTERFACE."
-          wg set "$INTERFACE" \
+          # Bootstrap namespace is needed for the PQ upgrade process.
+          ip link add "$INTERFACE" netns "$BOOTSTRAP" type wireguard
+          ip netns exec "$BOOTSTRAP" wg set "$INTERFACE" \
             private-key "$PRIVATEKEY_PATH" \
             peer "$SERVER_PUBLICKEY" \
             endpoint "$SERVER_ENDPOINT_IPV4" \
             allowed-ips "0.0.0.0/0,::0/0"
+          ip -n "$BOOTSTRAP" addr add "$IPV4_ENDPOINT" dev "$INTERFACE"
+          ip -n "$BOOTSTRAP" link set "$INTERFACE" up
+          ip -n "$BOOTSTRAP" route add 10.64.0.1/32 dev "$INTERFACE"
+
+          echo "[+] Negotiating a post-quantum WireGuard preshared key."
+          ip netns exec "$BOOTSTRAP" mullvad-upgrade-tunnel -wg-interface "$INTERFACE"
 
           echo "[+] Moving interface $INTERFACE to namespace $NAMESPACE."
-          ip link set "$INTERFACE" netns "$NAMESPACE"
+          ip -n "$BOOTSTRAP" link set "$INTERFACE" netns "$NAMESPACE"
 
           echo "[+] Setting interface $INTERFACE up."
           ip -n "$NAMESPACE" link set "$INTERFACE" up
@@ -198,9 +206,31 @@
 
         serviceConfig = {
           Type = "oneshot";
+          TimeoutStartSec = "90s";
           Restart = "on-failure";
           RestartSec = 30;
         };
+      };
+
+      systemd.services.check-mullvad-netns = {
+        description = "Check Mullvad tunnel connectivity";
+        startAt = "*:0/5";
+        after = [ "setup-mullvad-netns.service" ];
+        serviceConfig.Type = "oneshot";
+        path = [
+          pkgs.iproute2
+          pkgs.netcat-openbsd
+        ];
+        script = ''
+          probe() {
+            ip netns exec ${mullvadNamespace} nc -nz -w 5 ${mullvadNameserver} 53
+          }
+          if probe; then exit 0; fi
+          sleep 15
+          if probe; then exit 0; fi
+          echo "Mullvad DNS unreachable. Reconnecting to Mullvad."
+          systemctl --no-block start setup-mullvad-netns.service
+        '';
       };
 
       environment.etc.mullvad-resolvconf = {
