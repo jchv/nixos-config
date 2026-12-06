@@ -7,14 +7,11 @@ without giving effective root access to the user and without requiring text
 editors to need root access to edit the nixos-config.
 
 ## SOPS setup
-Add root config for SOPS:
-
-```shell
-mkdir -p ~/.config/sops/age && nix run nixpkgs#ssh-to-age -- -private-key -i /etc/ssh/ssh_host_ed25519_key -o /root/.config/sops/age/keys.txt
 ```
+# Set up SOPS key for machine
+sudo install -d -m 0700 /var/lib/sops-nix
+sudo age-keygen -pq -o /var/lib/sops-nix/age-pq.txt
 
-Add recipient to SOPS:
-
-```shell
-nix shell nixpkgs#ssh-to-age -c bash -c 'cat /etc/ssh/ssh_host_ed25519_key.pub | ssh-to-age'
+# Get the SOPS recipient to add to .sops.yaml
+sudo age-keygen -y /var/lib/sops-nix/age-pq.txt
 ```

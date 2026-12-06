@@ -1,7 +1,7 @@
 {
   description = "My NixOS configuration flake";
   inputs = {
-    nixpkgs.url = "github:nixos/nixpkgs/nixos-unstable-small";
+    nixpkgs.url = "https://channels.nixos.org/nixos-26.11/nixexprs.tar.zst";
     nixos-hardware.url = "github:NixOS/nixos-hardware/master";
 
     nix-index-database.url = "github:nix-community/nix-index-database";
@@ -10,7 +10,7 @@
     sops-nix.url = "github:Mic92/sops-nix";
     sops-nix.inputs.nixpkgs.follows = "nixpkgs";
 
-    home-manager.url = "github:nix-community/home-manager";
+    home-manager.url = "github:nix-community/home-manager/release-26.11";
     home-manager.inputs.nixpkgs.follows = "nixpkgs";
 
     nur.url = "github:nix-community/NUR";
@@ -61,7 +61,6 @@
       nixOSModules = [
         ./modules/base/nixos.nix
         ./modules/desktop
-        ./modules/dogfood
         ./modules/nas
         ./modules/users
         ./modules/vpn
@@ -111,8 +110,6 @@
     in
     {
       nixosConfigurations.curly = nixOSSystemFor "curly" [ ];
-      nixosConfigurations.taiga = nixOSSystemFor "taiga" [ surface ];
-      nixosConfigurations.puchiko = nixOSSystemFor "puchiko" [ micropc ];
       nixosConfigurations.mii = nixOSSystemFor "mii" [ framework-16-7040-amd ];
       darwinConfigurations.andou = nixDarwinSystemFor "andou" [ ];
     }

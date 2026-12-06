@@ -27,8 +27,18 @@
       # Enable firmware updater.
       fwupd.enable = true;
       openssh = {
+        hostKeys = [
+          {
+            type = "mldsa44-ed25519";
+            path = "/etc/ssh/ssh_host_mldsa44_ed25519_key";
+          }
+        ];
         settings.X11Forwarding = true;
       };
+    };
+    sops = {
+      age.keyFile = "/var/lib/sops-nix/age-pq.txt";
+      gnupg.sshKeyPaths = [ ];
     };
     # Localization/internationalization
     console.keyMap = "us";

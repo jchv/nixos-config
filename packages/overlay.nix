@@ -108,7 +108,6 @@ in
 
     meta = prev.deadbeef.meta;
   };
-  lore = final.callPackage ./lore { };
 
   kdePackages = prev.kdePackages.overrideScope (kfinal: kprev: {
     krdp = kprev.krdp.overrideAttrs (old: {

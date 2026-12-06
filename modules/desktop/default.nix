@@ -148,7 +148,6 @@ in
           pkgs.gst_all_1.gst-plugins-good
           pkgs.gst_all_1.gst-plugins-ugly
           pkgs.gst_all_1.gstreamer
-          pkgs.gtk2
           pkgs.gtk3
           pkgs.harfbuzz
           pkgs.icu # Needed by dotnet apps
@@ -167,7 +166,7 @@ in
           pkgs.libjpeg
           pkgs.libmikmod
           pkgs.libogg
-          pkgs.libpng12
+          pkgs.libpng
           pkgs.libpulseaudio
           pkgs.librsvg
           pkgs.libsamplerate
@@ -263,7 +262,6 @@ in
           enable = true;
           support32Bit = true;
         };
-        jack.enable = true;
         pulse.enable = true;
       };
       printing.enable = true;
