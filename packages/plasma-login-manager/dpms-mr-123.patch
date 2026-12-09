@@ -1,0 +1,152 @@
+diff --git a/src/frontend/greeter/greetereventfilter.cpp b/src/frontend/greeter/greetereventfilter.cpp
+index f354e37db139a93758f9c1d705080f0fa41b4f74..1fe734d6b91dbcb6f4031fa3d054706c173a0112 100644
+--- a/src/frontend/greeter/greetereventfilter.cpp
++++ b/src/frontend/greeter/greetereventfilter.cpp
+@@ -40,6 +40,21 @@ void GreeterEventFilter::setWindow(QQuickWindow *window)
+     Q_EMIT windowChanged();
+ }
+ 
++void GreeterEventFilter::turnOffScreens()
++{
++    auto dpms = new KScreen::Dpms(this);
++    if (dpms->isSupported()) {
++        connect(dpms, &KScreen::Dpms::hasPendingChangesChanged, this, [dpms](bool hasPendingChanges) {
++            if (!hasPendingChanges) {
++                dpms->deleteLater();
++            }
++        });
++        dpms->switchMode(KScreen::Dpms::Off);
++    } else {
++        dpms->deleteLater();
++    }
++}
++
+ bool GreeterEventFilter::eventFilter(QObject *obj, QEvent *event)
+ {
+     Q_UNUSED(obj)
+@@ -48,19 +63,7 @@ bool GreeterEventFilter::eventFilter(QObject *obj, QEvent *event)
+         auto *keyEvent = static_cast<QKeyEvent *>(event);
+ 
+         if (keyEvent->key() == Qt::Key_Escape) {
+-            // Esc -> turn off screens
+-            auto dpms = new KScreen::Dpms(this);
+-            if (dpms->isSupported()) {
+-                connect(dpms, &KScreen::Dpms::hasPendingChangesChanged, this, [dpms](bool hasPendingChanges) {
+-                    if (!hasPendingChanges) {
+-                        dpms->deleteLater();
+-                    }
+-                });
+-                dpms->switchMode(KScreen::Dpms::Off);
+-            } else {
+-                dpms->deleteLater();
+-            }
+-
++            turnOffScreens();
+             Q_EMIT escapeKeyPressed();
+ 
+             return true;
+diff --git a/src/frontend/greeter/greetereventfilter.h b/src/frontend/greeter/greetereventfilter.h
+index dd31f76ab86f2cccd5e1644067ce239600e31a46..ff1d68e6e47666e89f8ee4892443f8bd6870c3b3 100644
+--- a/src/frontend/greeter/greetereventfilter.h
++++ b/src/frontend/greeter/greetereventfilter.h
+@@ -18,6 +18,8 @@ public:
+     QQuickWindow *window() const;
+     void setWindow(QQuickWindow *window);
+ 
++    Q_INVOKABLE void turnOffScreens();
++
+ Q_SIGNALS:
+     void windowChanged();
+ 
+diff --git a/src/frontend/greeter/qml/GreeterState.qml b/src/frontend/greeter/qml/GreeterState.qml
+index f3233e14eda74763d846a2cab21443b7de66dc65..912e8f80e3322e6303ab8977c08ec04cd2c5cd54 100644
+--- a/src/frontend/greeter/qml/GreeterState.qml
++++ b/src/frontend/greeter/qml/GreeterState.qml
+@@ -117,6 +117,8 @@ Item {
+         }
+     }
+ 
++    signal screenOffRequested()
++
+     Timer {
+         id: greeterTimeoutTimer
+         running: false
+@@ -125,10 +127,20 @@ Item {
+             if (internal.activeWindow) {
+                 greeterState.showPassword = false;
+                 timeoutWindow(internal.activeWindow);
++                if (screenOffTimer.interval > 0) {
++                    screenOffTimer.start();
++                }
+             }
+         }
+     }
+ 
++    Timer {
++        id: screenOffTimer
++        running: false
++        interval: PlasmaLogin.Settings.screenOffTimeout * 1000
++        onTriggered: greeterState.screenOffRequested()
++    }
++
+     function clearPasswords(): void {
+         userListPassword = "";
+         userPromptPassword = "";
+@@ -143,6 +155,8 @@ Item {
+ 
+         window.requestActivate();
+ 
++        screenOffTimer.stop();
++
+         if (!inhibitGreeterTimeout) {
+             greeterTimeoutTimer.restart();
+         }
+@@ -154,6 +168,7 @@ Item {
+         }
+ 
+         greeterTimeoutTimer.stop();
++        screenOffTimer.stop();
+     }
+ 
+     // Remember last logged in user/session
+diff --git a/src/frontend/greeter/qml/Main.qml b/src/frontend/greeter/qml/Main.qml
+index ae440c0d9b383c21712020e880aab21a0743ec8e..c1fe902ada432199f768a74a06b53dfe0b99b371 100644
+--- a/src/frontend/greeter/qml/Main.qml
++++ b/src/frontend/greeter/qml/Main.qml
+@@ -45,6 +45,7 @@ Item {
+     }
+ 
+     PlasmaLogin.GreeterEventFilter {
++        id: greeterEventFilter
+         window: root.Window.window
+ 
+         onKeyPressed: {
+@@ -62,6 +63,14 @@ Item {
+         }
+     }
+ 
++    Connections {
++        target: PlasmaLogin.GreeterState
++
++        function onScreenOffRequested(): void {
++            greeterEventFilter.turnOffScreens();
++        }
++    }
++
+     MouseArea {
+         id: loginScreenRoot
+         anchors.fill: parent
+diff --git a/src/frontend/settings/plasmaloginsettingsbase.kcfg b/src/frontend/settings/plasmaloginsettingsbase.kcfg
+index fbe19ad456e6656d6c0b804d025b8d6deaebc0aa..0280200e108e355c03f697dac6fdd935125801cb 100644
+--- a/src/frontend/settings/plasmaloginsettingsbase.kcfg
++++ b/src/frontend/settings/plasmaloginsettingsbase.kcfg
+@@ -28,5 +28,9 @@
+     <entry name="WallpaperPluginId" type="String">
+       <default code="true">defaultWallpaperPluginId()</default>
+     </entry>
++    <entry name="ScreenOffTimeout" type="Int">
++      <default>30</default>
++      <min>0</min>
++    </entry>
+   </group>
+ </kcfg>

@@ -122,6 +122,11 @@ in
   };
 
   kdePackages = prev.kdePackages.overrideScope (kfinal: kprev: {
+    plasma-login-manager = kprev.plasma-login-manager.overrideAttrs (old: {
+      # https://invent.kde.org/plasma/plasma-login-manager/-/merge_requests/123
+      patches = (old.patches or [ ]) ++ [ ./plasma-login-manager/dpms-mr-123.patch ];
+    });
+
     krdp = kprev.krdp.overrideAttrs (old: {
       version = "6.8.80";
       src = prev.fetchFromGitHub {
