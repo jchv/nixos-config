@@ -19,11 +19,40 @@ let
     };
 in
 {
-  unfree = import "${final.inputs.nixpkgs}" {
-    config.allowUnfree = true;
-    system = prev.stdenv.hostPlatform.system;
-  };
+  unfree =
+    if prev.config.allowUnfree then
+      final
+    else
+      import prev.path {
+        inherit (prev) overlays;
+        config = prev.config // { allowUnfree = true; };
+        localSystem = prev.stdenv.buildPlatform;
+        crossSystem =
+          if lib.systems.equals prev.stdenv.buildPlatform prev.stdenv.hostPlatform then
+            null
+          else
+            prev.stdenv.hostPlatform;
+      };
   firefoxAddons = lib.recurseIntoAttrs (callPackage ./firefox-addons { inherit (final) nur; });
+  snes9x-emunwa = prev.snes9x-gtk.overrideAttrs (finalAttrs: oldAttrs: {
+    pname = "snes9x-emunwa";
+    version = "1.63-sa1";
+    src = final.fetchFromGitHub {
+      owner = "Skarsnik";
+      repo = "snes9x-emunwa";
+      tag = finalAttrs.version;
+      fetchSubmodules = true;
+      hash = "sha256-VCQOoYJVJxeIg6yX68r9q5squJop/nSOn5u1v2Xr7Q4=";
+    };
+    meta = oldAttrs.meta // {
+      description = "GTK Snes9x emulator with Emulator Network Access support";
+      homepage = "https://github.com/Skarsnik/snes9x-emunwa";
+      license = oldAttrs.meta.license // {
+        url = "${finalAttrs.meta.homepage}/blob/${finalAttrs.version}/LICENSE";
+      };
+      mainProgram = "snes9x-gtk";
+    };
+  });
   mullvad-upgrade-tunnel = final.buildGoModule (attrs: {
     pname = "mullvad-upgrade-tunnel";
     version = "1.0.6";
