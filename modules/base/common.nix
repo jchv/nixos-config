@@ -50,6 +50,8 @@
         ];
         secret-key-files = config.sops.secrets."nix/secret-key".path;
         extra-trusted-public-keys = "jchw:6KUKtpuykOWMdecyfgKbRW9boZkflWgB5PHi+O9sST4=";
+        keep-outputs = true;
+        keep-derivations = true;
       };
       gc = {
         automatic = true;
